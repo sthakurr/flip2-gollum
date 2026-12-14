@@ -13,6 +13,12 @@ data:
         representation: get_tokens
         model_name: t5-base
         pooling_method: average
+    featurizer:
+      class_path: gollum.data.module.Featurizer
+      init_args:
+        representation: get_tokens
+        model_name: t5-base
+        pooling_method: average
     initializer:
       class_path: gollum.initialization.initializers.BOInitializer
       init_args:
@@ -60,20 +66,21 @@ surrogate_model:
       class_path: gpytorch.means.ConstantMean
     standardize: true
     normalize: false
-    # softplus(0): what every run before the hyper-init fix actually used, whatever the config said.
-    # Pinned so this arm differs from the baseline only in median_heuristic_init.
-    initial_noise_val: 0.6931
+    initial_noise_val: 1.0
     noise_constraint: 1.0e-04
-    initial_outputscale_val: 0.6931
-    # overridden per BO iteration by the median heuristic; kept for the baseline comparison
-    initial_lengthscale_val: 0.6931
-    median_heuristic_init: true
+    initial_outputscale_val: 1.0
+    initial_lengthscale_val: 1.0
     gp_lr: 0.2
     ft_lr: 0.002
     scale_embeddings: true
+    embedding_norm: per_dim
+    embedding_norm_bounds: [-1.0, 1.0]
+    dimension_aware_prior: true
+    dimension_aware_prefactor: 0.4
+    dimension_aware_offset: 4.0
     train_mll_additionally: false
     finetuning_model:
-      class_path: gollum.featurization.deep.LLMFeaturizer
+      class_path: gollum.featurization.deep.LLMFeaturizer 
       init_args:
         projection_dim: 64
         from_top: true
@@ -84,4 +91,4 @@ surrogate_model:
         lora_dropout: 0.2
         trainable: true
 n_iters: 50
-seed: 4
+seed: 0

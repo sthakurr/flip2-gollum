@@ -86,4 +86,4 @@ surrogate_model:
         lora_dropout: 0.2
         trainable: true
 n_iters: 50
-seed: 4
+seed: 0

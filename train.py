@@ -250,7 +250,7 @@ def train(config):
     
     model_name = config["data"]["init_args"]["featurizer"]["init_args"]["model_name"]
     model_short = model_name.split("/")[-1]
-    run_name = f"{model_short}_seed{config['seed']}"
+    run_name = f"{model_short}_seed{config['seed']}{config.get('run_name_suffix', '')}"
 
     with wandb.init(
         project=config.get("wandb_project", "gollum_mech"),
@@ -483,6 +483,7 @@ def main():
    
     parser.add_argument("--group", type=str, help="Wandb group runs")
     parser.add_argument("--wandb_project", type=str, default="gollum_mech", help="Wandb project name")
+    parser.add_argument("--run_name_suffix", type=str, default="", help="Suffix appended to the wandb run name")
     parser.add_argument("--visualize", type=bool, default=False, help="Visualize embeddings after training")
     parser.add_argument("--full_data_path", type=str, default=None, help="Path to full dataset with split labels (for visualization)")
     parser.add_argument("--save_checkpoints", type=bool, default=False, help="Save finetuned model checkpoints for DeepGP runs")

@@ -1,0 +1,16 @@
+# Create: wandb sweep --project <project> configs/sweeps/pllm_phi_sweep.yaml
+# Run:    sbatch jobs/run_train.sh <entity>/<project>/<sweep_id>
+name: pllm_phi_sweep
+program: train.py
+method: grid
+parameters:
+  seed:
+    values: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+command:
+  - ${env}
+  - python
+  - ${program}
+  - --config
+  - configs/pllm_phi_perdim_prior.yaml
+  - --run_name_suffix=_perdim_prior
+  - ${args}

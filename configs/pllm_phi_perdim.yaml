@@ -1,12 +1,18 @@
 data:
   class_path: gollum.data.module.BaseDataModule
   init_args:
-    data_path: data/buchwald-hartwig/bh_reaction_2.csv
+    data_path: data/buchwald-hartwig/bh_reaction_1.csv
     input_column: procedure
     target_column: objective
     maximize: true
     exclude_top: true
     normalize_input: original
+    featurizer:
+      class_path: gollum.data.module.Featurizer
+      init_args:
+        representation: get_tokens
+        model_name: t5-base
+        pooling_method: average
     featurizer:
       class_path: gollum.data.module.Featurizer
       init_args:
@@ -60,26 +66,18 @@ surrogate_model:
       class_path: gpytorch.means.ConstantMean
     standardize: true
     normalize: false
-    # softplus(0): what every run before the hyper-init fix actually used, whatever the config said.
-    # Pinned so this arm differs from the baseline only in the embedding normalization.
-    initial_noise_val: 0.6931
+    initial_noise_val: 1.0
     noise_constraint: 1.0e-04
-    initial_outputscale_val: 0.6931
-    # left at the pre-fix default so the only change against the baseline is the normalization
-    initial_lengthscale_val: 0.6931
-    median_heuristic_init: false
+    initial_outputscale_val: 1.0
+    initial_lengthscale_val: 0.6913
     gp_lr: 0.2
     ft_lr: 0.002
     scale_embeddings: true
-    # per_dim: min-max each embedding dimension separately, instead of one global scalar.
-    # Mirrors the "local" branch of Chen/Fleck/Stuyver's chemical-BO featurization.
-    # Bounds kept at the global scaler's (-1, 1) so this differs from the baseline only in the
-    # axis; theirs targets [0, 1], which halves every distance.
     embedding_norm: per_dim
     embedding_norm_bounds: [-1.0, 1.0]
     train_mll_additionally: false
     finetuning_model:
-      class_path: gollum.featurization.deep.LLMFeaturizer
+      class_path: gollum.featurization.deep.LLMFeaturizer 
       init_args:
         projection_dim: 64
         from_top: true
