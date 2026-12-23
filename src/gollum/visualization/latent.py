@@ -31,22 +31,15 @@ def group_distances(emb, y):
 
 
 class LatentDiagnostics:
-    def __init__(self, out_dir, viz_x, viz_y, save_models, viz_latent, plot_dist):
+    def __init__(self, out_dir, viz_x, viz_y, viz_latent, plot_dist):
         self.dir = out_dir
         self.viz_x = viz_x
         self.viz_y = viz_y.squeeze().cpu()
-        self.save_models = save_models
         self.viz_latent = viz_latent
         self.plot_dist = plot_dist
         self.records = []
 
     def record(self, model, epoch):
-        if self.save_models:
-            os.makedirs(self.dir, exist_ok=True)
-            torch.save(model.finetuning_model.state_dict(),
-                       os.path.join(self.dir, f"epoch{epoch}.pt"))
-        if not (self.viz_latent or self.plot_dist):
-            return
         model.finetuning_model.eval()
         with torch.no_grad():
             emb = model.embed_eval(self.viz_x).detach().cpu()

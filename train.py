@@ -74,8 +74,7 @@ def main():
     # parser.add_argument("--group", type=str, help="Wandb group runs")
     parser.add_argument("--name", type=str, default=None, help="Wandb run name base")
     parser.add_argument("--wandb_project", type=str, default=None, help="Wandb project name (default gollum-flip2-final)")
-    parser.add_argument("--save_model", type=bool, default=False, help="Save the finetuned model after training")
-    parser.add_argument("--save_epoch_models", type=bool, default=False, help="DeepGP: save the finetuning model at every fit epoch")
+    parser.add_argument("--save_epoch_models", type=bool, default=False, help="DeepGP: save the finetuned model (+ config) at every Phase-1 BO iteration to MODEL_DIR/<dataset>_seed<N>")
     parser.add_argument("--visualize_latent", type=bool, default=False, help="DeepGP: plot latent-space (UMAP) evolution across fit epochs")
     parser.add_argument("--plot_distances", type=bool, default=False, help="DeepGP: plot d_hh/d_ll/d_hl (80/20 fitness-quantile latent distances) across fit epochs")
 

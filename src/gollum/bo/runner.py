@@ -1,16 +1,17 @@
 """Run orchestration: build the data module and optimizer from a config, then
 drive the phases (Phase-1 BO, test eval, Phase-2 BO) inside a single W&B run.
 """
+import json
 import logging
 import os
 
-import torch
 import wandb
+import yaml
 
 from gollum.bo.config import (
-    CHECKPOINT_DIR,
     apply_cli_overrides,
     make_run_name,
+    model_dir,
     validate_configuration,
 )
 from gollum.bo.optimizer import BotorchOptimizer
@@ -72,6 +73,12 @@ def train(config):
         config=wandb_config, name=run_name
     ) as run:
 
+        if config.get("save_epoch_models"):
+            out = model_dir(config)
+            os.makedirs(out, exist_ok=True)
+            with open(os.path.join(out, "config.yaml"), "w") as fh:
+                yaml.safe_dump(json.loads(json.dumps(config, default=str)), fh, sort_keys=False)
+
         dm = setup_data(config)
         bo = setup_bo_optimizer(config)
 
@@ -104,17 +111,6 @@ def train(config):
                     config, dm, bo, phase2_iters,
                     epoch_offset=phase1_iters + 1, seed_source=seed_source,
                 )
-
-        # Save finetuned model if using DeepGP
-        if config["surrogate_model"]["class_path"] == "gollum.surrogate_models.gp.DeepGP" and config["save_model"] == True:
-            model_save_path = os.path.join(
-                CHECKPOINT_DIR, run.name if run else "default", "finetuned_model.pt"
-            )
-            os.makedirs(os.path.dirname(model_save_path), exist_ok=True)
-            torch.save(
-                bo.surrogate_model.finetuning_model.state_dict(), model_save_path
-            )
-            print(f"Saved finetuned model to {model_save_path}")
 
         pl_logger.setLevel(logging.INFO)
         wandb.finish()

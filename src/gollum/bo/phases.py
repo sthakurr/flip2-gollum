@@ -9,12 +9,26 @@ import torch
 import wandb
 from tqdm import tqdm
 
-from gollum.bo.config import CHECKPOINT_DIR
+from gollum.bo.config import CHECKPOINT_DIR, model_dir
 from gollum.metrics import (
     calculate_data_stats,
     log_bo_metrics,
     log_surrogate_eval,
 )
+
+
+def save_finetuned(config, model, epoch):
+    """Save this iteration's DeepGP finetuner to model_dir(config)/iter{epoch}.pt.
+    Frozen PLM backbone weights are skipped: only LoRA adapters, modules_to_save,
+    the projector and pooling weights are kept."""
+    ft = getattr(model, "finetuning_model", None)
+    if ft is None:
+        return
+    state = {
+        k: v.detach().cpu() for k, v in ft.state_dict().items()
+        if not k.startswith("llm.") or "lora_" in k or "modules_to_save" in k
+    }
+    torch.save(state, os.path.join(model_dir(config), f"iter{epoch}.pt"))
 
 
 def _run_out_dir():
@@ -126,16 +140,15 @@ def run_bo(config, dm, bo, data_stats, n_iters=None):
 
     # Opt-in latent diagnostics (DeepGP only): once per BO epoch, embed the whole
     # train+heldout pool with that epoch's just-fit model to plot latent-space
-    # evolution + d_hh/d_ll/d_hl, and/or save the finetuned model.
+    # evolution + d_hh/d_ll/d_hl.
     diag = None
     if (config["surrogate_model"]["class_path"] == "gollum.surrogate_models.gp.DeepGP"
-            and any(config.get(f) for f in ("save_epoch_models", "visualize_latent", "plot_distances"))):
+            and any(config.get(f) for f in ("visualize_latent", "plot_distances"))):
         from gollum.visualization.latent import LatentDiagnostics
         diag = LatentDiagnostics(
             out_dir=os.path.join(CHECKPOINT_DIR, wandb.run.name if wandb.run else "default", "latent"),
             viz_x=torch.cat([dm.train_x, dm.heldout_x], dim=0).to("cuda", torch.float64),
             viz_y=torch.cat([dm.train_y, dm.heldout_y], dim=0),
-            save_models=bool(config.get("save_epoch_models")),
             viz_latent=bool(config.get("visualize_latent")),
             plot_dist=bool(config.get("plot_distances")),
         )
@@ -147,6 +160,8 @@ def run_bo(config, dm, bo, data_stats, n_iters=None):
 
         ## this trains the model, updates acqf and returns the next point to evaluate
         x_next = bo.suggest_next_experiments(train_x, train_y, design_space)
+        if config.get("save_epoch_models"):
+            save_finetuned(config, bo.surrogate_model, i)
         if diag is not None:
             diag.record(bo.surrogate_model, i)
         log_acq_topk(dm, getattr(bo, "last_acq_scores", None), i)  # comment out to disable

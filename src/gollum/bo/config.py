@@ -1,7 +1,23 @@
 """Config assembly for BO runs: CLI overrides, validation, acquisition specs
 and W&B run naming.
 """
+import os
 CHECKPOINT_DIR = "/scratch/saumya/gollum/"
+MODEL_DIR = "/work/liac/saumya/runs/gollum"
+
+
+def model_dir(config):
+    """MODEL_DIR/<dataset>_seed<N>_<name>, with the dataset name taken from
+    data_path. The name keeps different arms on the same dataset apart."""
+    path = config["data"]["init_args"]["data_path"]
+    dataset = (
+        f"{os.path.basename(os.path.dirname(path))}_"
+        f"{os.path.splitext(os.path.basename(path))[0]}"
+    )
+    out = f"{dataset}_seed{config['seed']}"
+    if config.get("name"):
+        out += f"_{config['name']}"
+    return os.path.join(MODEL_DIR, out)
 
 MODEL_EMBEDDING_SIZES = {
     "WhereIsAI/UAE-Large-V1": 1024,
