@@ -3,6 +3,8 @@ from gpytorch.metrics import (
     negative_log_predictive_density,
     quantile_coverage_error,
 )
+import math
+from scipy.stats import spearmanr
 import wandb
 import torch
 import torch.nn.functional as F
@@ -23,17 +25,61 @@ def log_model_parameters(model, epoch=0):
         wandb.log({transformed_name: value, "epoch": epoch})
 
 
-def calculate_model_fit_metrics(posterior, y, stage="train"):
-    preds, variances = posterior.mean, posterior.variance
+def calculate_predictive_calibration(preds, variances, y, stage="train", n_bins=10):
+    """Calibration of single-output Gaussian predictive marginals."""
+    preds = preds.reshape(-1)
+    variances = variances.reshape(-1).to(preds)
+    y = y.reshape(-1).to(preds)
+    variances = variances.clamp_min(torch.finfo(variances.dtype).tiny)
+    squared_error = (y - preds).square()
+    std = variances.sqrt()
+    standardized_error = squared_error / variances
 
-    preds = posterior.mean.squeeze()
-    variances = posterior.variance.squeeze()
-    y = y.squeeze()
+    # ENCE uses equal-sized bins ordered by predicted uncertainty.
+    bins = torch.tensor_split(variances.argsort(), min(n_bins, y.numel()))
+    rmv = torch.stack([variances[idx].mean().sqrt() for idx in bins])
+    rmse = torch.stack([squared_error[idx].mean().sqrt() for idx in bins])
+    ence = ((rmv - rmse).abs() / rmv).mean()
+    marginal_nlpd = 0.5 * (math.log(2 * math.pi) + variances.log() + standardized_error).mean()
+    deviation = torch.distributions.Normal(0.0, 1.0).icdf(torch.tensor(0.975)).to(preds)
+    coverage = ((y - preds).abs() < deviation * std).double().mean()
+
+    absolute_error = (y - preds).abs()
+    error_spearman = float("nan")
+    if y.numel() > 1 and std.min() < std.max() and absolute_error.min() < absolute_error.max():
+        error_spearman = float(spearmanr(
+            std.detach().cpu().numpy(), absolute_error.detach().cpu().numpy()
+        ).correlation)
+
+    return {
+        f"{stage}/marginal_nlpd": marginal_nlpd.item(),
+        f"{stage}/ence": ence.item(),
+        f"{stage}/msse": standardized_error.mean().item(),
+        f"{stage}/coverage_95": coverage.item(),
+        f"{stage}/uncertainty_error_spearman": error_spearman,
+        f"{stage}/mean_predictive_std": std.mean().item(),
+    }
+
+
+def calculate_model_fit_metrics(posterior, y, stage="train", train_y=None):
+    """Score a single-output predictive distribution on the original target scale."""
+    posterior = getattr(posterior, "mvn", posterior)
+    preds = posterior.mean.reshape(-1)
+    variances = posterior.variance.reshape(-1)
+    y = y.reshape(-1).to(preds)
     mse = F.mse_loss(preds, y)
     mae = torch.mean(torch.abs(preds - y))
-    r2 = 1 - (torch.sum((y - preds) ** 2) / torch.sum((y - torch.mean(y)) ** 2))
+    total_variation = torch.sum((y - y.mean()) ** 2)
+    r2 = y.new_tensor(float("nan"))
+    if total_variation > 0:
+        r2 = 1 - torch.sum((y - preds) ** 2) / total_variation
     nlpd = negative_log_predictive_density(posterior, y)
-    msll = mean_standardized_log_loss(posterior, y)
+    if train_y is not None:
+        train_y = train_y.reshape(-1).to(preds)
+    if train_y is not None and (train_y.numel() < 2 or train_y.var() == 0):
+        msll = y.new_tensor(float("nan"))
+    else:
+        msll = mean_standardized_log_loss(posterior, y, train_y=train_y)
     qce = quantile_coverage_error(posterior, y)
 
     metrics = {
@@ -43,6 +89,7 @@ def calculate_model_fit_metrics(posterior, y, stage="train"):
         f"{stage}/nlpd": nlpd.item(),
         f"{stage}/msll": msll.item(),
         f"{stage}/qce": qce.item(),
+        **calculate_predictive_calibration(preds, variances, y, stage=stage),
     }
     
    

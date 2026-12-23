@@ -3,6 +3,8 @@ drive the phases (Phase-1 BO, test eval, Phase-2 BO) inside a single W&B run.
 """
 import logging
 import os
+import json
+from pathlib import Path
 
 import torch
 import wandb
@@ -67,16 +69,22 @@ def train(config):
     wandb_config["mode"] = mode
     run_name = make_run_name(config, mode)
 
+    if config.get("results_dir"):
+        results_dir = Path(config["results_dir"])
+        results_dir.mkdir(parents=True, exist_ok=True)
+        (results_dir / "config.json").write_text(json.dumps(config, indent=2, default=str))
+
     with wandb.init(
         project=config.get("wandb_project") or "gollum-flip2-final",
-        config=wandb_config, name=run_name
+        config=wandb_config, name=run_name, mode=config.get("wandb_mode")
     ) as run:
 
         dm = setup_data(config)
         bo = setup_bo_optimizer(config)
 
         data_stats = calculate_data_stats(dm.x, dm.y)
-        log_data_stats(data_stats)
+        if not run.disabled:
+            log_data_stats(data_stats)
 
         # Phase iteration counts: two-phase uses separate phase1/phase2 budgets;
         # Phase-1-only falls back to n_iters.

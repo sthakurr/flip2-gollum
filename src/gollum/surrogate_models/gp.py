@@ -13,6 +13,8 @@ from gpytorch.means import ConstantMean
 from torch.optim.lr_scheduler import StepLR
 
 from botorch.optim.fit import fit_gpytorch_mll_torch
+from botorch.optim.core import torch_minimize
+from botorch.optim.stopping import ExpMAStoppingCriterion
 import wandb
 from botorch.fit import fit_gpytorch_mll
 from botorch.models import SingleTaskGP
@@ -103,7 +105,7 @@ class GP(SurrogateModel, SingleTaskGP):
         mll.train()
         mll = mll.to(self.train_x)
 
-        if wandb.run is not None:
+        if wandb.run is not None and not wandb.run.disabled:
             with torch.no_grad():
                 kx = self.transform_inputs(self.train_x)
                 wandb.log({
@@ -158,7 +160,11 @@ class DeepGP(SurrogateModel, SingleTaskGP):
         train_mll_additionally: bool = False,
         finetuning_model: Union[None, BaseNNFeaturizer] = None,
         max_fit_iter: int = 100,
+        finetuning_mode: str = "joint",
     ) -> None:
+
+        if finetuning_mode not in ("joint", "supervised"):
+            raise ValueError("finetuning_mode must be 'joint' or 'supervised'")
 
         tkwargs = {
             "device": torch.device("cuda" if torch.cuda.is_available() else "cpu"),
@@ -220,13 +226,19 @@ class DeepGP(SurrogateModel, SingleTaskGP):
         self.scale_embeddings = scale_embeddings
         self.train_mll_additionally = train_mll_additionally
         self.max_fit_iter = max_fit_iter
+        self.finetuning_mode = finetuning_mode
 
         self.to_gpu()
 
     def embed(self, x):
         """Featurize + scale x into the space the kernel sees (what forward feeds
         the mean/covar modules)."""
-        finetuned = self.finetuning_model(x)
+        if self.finetuning_mode == "supervised":
+            self.finetuning_model.eval()
+            with torch.no_grad():
+                finetuned = self.finetuning_model(x)
+        else:
+            finetuned = self.finetuning_model(x)
         if self.scale_embeddings:
             finetuned = self.scale_to_bounds(finetuned)
         return finetuned
@@ -234,9 +246,11 @@ class DeepGP(SurrogateModel, SingleTaskGP):
     def forward(self, x):
         finetuned = self.embed(x)
         self.finetuned = finetuned
+        return self._embedding_distribution(finetuned)
 
-        mean_x = self.mean_module(self.finetuned)
-        covar_x = self.covar_module(self.finetuned)
+    def _embedding_distribution(self, embeddings):
+        mean_x = self.mean_module(embeddings)
+        covar_x = self.covar_module(embeddings)
 
         return gpytorch.distributions.MultivariateNormal(mean_x, covar_x)
 
@@ -256,12 +270,70 @@ class DeepGP(SurrogateModel, SingleTaskGP):
         self.train_targets = self.train_targets.to(device)
         self.train_y = self.train_y.to(device)
 
+    def _fit_supervised(self):
+        embedding_dim = (
+            self.finetuning_model.projection_dim or self.finetuning_model.input_dim
+        )
+        head = torch.nn.Linear(embedding_dim, 1).to(self.train_y)
+        parameters = {
+            name: param
+            for name, param in self.finetuning_model.named_parameters()
+            if param.requires_grad
+        }
+        parameters.update({
+            f"regression_head.{name}": param for name, param in head.named_parameters()
+        })
+        optimizer = torch.optim.AdamW(
+            parameters.values(), lr=self.ft_lr, weight_decay=self.wd_llm
+        )
+        scheduler = StepLR(optimizer, step_size=1, gamma=self.gp_step_lr)
+
+        def mse_closure():
+            optimizer.zero_grad()
+            predictions = head(self.finetuning_model(self.train_x)).squeeze(-1)
+            loss = torch.nn.functional.mse_loss(
+                predictions, self.train_targets.reshape_as(predictions)
+            )
+            loss.backward()
+            if wandb.run is not None and not wandb.run.disabled:
+                wandb.log({
+                    "loss/supervised_mse": loss.item(),
+                    "lr/llm_lr": optimizer.param_groups[0]["lr"],
+                })
+            return loss, [param.grad for param in parameters.values()]
+
+        result = torch_minimize(
+            closure=mse_closure,
+            parameters=parameters,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            step_limit=self.max_fit_iter,
+            stopping_criterion=ExpMAStoppingCriterion(),
+        )
+        self.supervised_fit_steps = result.step
+        self.supervised_mse = result.fval
+        optimizer.zero_grad(set_to_none=True)
+        self.finetuning_model.requires_grad_(False)
+        self.finetuning_model.eval()
+        print(f"[supervised] DONE {result.step} steps, MSE={result.fval:.6f}", flush=True)
+
     def fit(self):
         self.train()
         self.likelihood.train()
         self.finetuning_model.train()
         mll = ExactMarginalLogLikelihood(self.likelihood, self)
         mll.train()
+
+        # Learned pooling weights are created lazily on the first forward.
+        if getattr(self.finetuning_model, "pooling_method", None) == "learned":
+            with torch.no_grad():
+                self.finetuning_model(self.train_x)
+
+        train_embeddings = None
+        if self.finetuning_mode == "supervised":
+            self._fit_supervised()
+            train_embeddings = self.embed(self.train_x)
+
         total_params = sum(p.numel() for p in self.parameters() if p.requires_grad)
         mll.to(torch.device("cuda" if torch.cuda.is_available() else "cpu"))
 
@@ -271,7 +343,10 @@ class DeepGP(SurrogateModel, SingleTaskGP):
 
         def gp_closure():
             self.optimizer.zero_grad()
-            output = self(self.train_x)
+            if train_embeddings is None:
+                output = self(self.train_x)
+            else:
+                output = self._embedding_distribution(train_embeddings)
             mll_loss = -mll(output, self.train_targets.squeeze())
             mll_loss.backward()
             grads = [p.grad for p in self.parameters() if p.requires_grad]
@@ -286,29 +361,28 @@ class DeepGP(SurrogateModel, SingleTaskGP):
                 flush=True,
             )
             _dbg["t_prev"] = _now
-            base = getattr(self.covar_module, "base_kernel", self.covar_module)
-            log = {
-                # moved out of the fit loop — logged once after the fit completes
-                # (one value per epoch); see end of fit().
-                # "embed/median_pairwise_dist": torch.pdist(self.finetuned.detach()).median().item(),
-                "kernel/lengthscale_mean": base.lengthscale.detach().mean().item(),
-                "fit_step": _dbg["step"],
-                "lr/llm_lr": self.optimizer.param_groups[0]["lr"],
-                "lr/gp_lr": self.optimizer.param_groups[1]["lr"],
-            }
-            if hasattr(self.covar_module, "outputscale"):
-                log["kernel/outputscale"] = self.covar_module.outputscale.detach().mean().item()
-            wandb.log(log)
+            if wandb.run is not None and not wandb.run.disabled:
+                base = getattr(self.covar_module, "base_kernel", self.covar_module)
+                log = {
+                    "kernel/lengthscale_mean": base.lengthscale.detach().mean().item(),
+                    "fit_step": _dbg["step"],
+                    "lr/gp_lr": self.optimizer.param_groups[-1]["lr"],
+                }
+                if self.finetuning_mode == "joint":
+                    log["lr/llm_lr"] = self.optimizer.param_groups[0]["lr"]
+                if hasattr(self.covar_module, "outputscale"):
+                    log["kernel/outputscale"] = self.covar_module.outputscale.detach().mean().item()
+                wandb.log(log)
             return mll_loss, grads
 
-        # Learned pooling weights are created lazily on the first forward; run one
-        # so they exist before the optimizer freezes the param list below.
-        if getattr(self.finetuning_model, "pooling_method", None) == "learned":
-            with torch.no_grad():
-                self.finetuning_model(self.train_x)
-
-        self.optimizer = torch.optim.AdamW(
-            [
+        param_groups = [
+            {"params": self.covar_module.parameters()},
+            {"params": self.mean_module.parameters()},
+            {"params": self.likelihood.parameters()},
+        ]
+        if self.finetuning_mode == "joint":
+            param_groups.insert(
+                0,
                 {
                     "params": (
                         p for p in self.finetuning_model.parameters() if p.requires_grad
@@ -316,10 +390,9 @@ class DeepGP(SurrogateModel, SingleTaskGP):
                     "lr": self.ft_lr,
                     "weight_decay": self.wd_llm,
                 },
-                {"params": self.covar_module.parameters()},
-                {"params": self.mean_module.parameters()},
-                {"params": self.likelihood.parameters()},
-            ],
+            )
+        self.optimizer = torch.optim.AdamW(
+            param_groups,
             lr=self.gp_lr,
             weight_decay=self.wd,
         )
@@ -359,6 +432,7 @@ class DeepGP(SurrogateModel, SingleTaskGP):
             f"trainable_params={total_params}",
             flush=True,
         )
+        self.gp_fit_steps = _dbg["step"]
 
         if self.train_mll_additionally:
             for param in self.finetuning_model.parameters():
@@ -367,7 +441,7 @@ class DeepGP(SurrogateModel, SingleTaskGP):
 
         # Embedding spread after the fit completes — one value per epoch (BO
         # iteration), replacing the per-fit-step logging in gp_closure.
-        if wandb.run is not None:
+        if wandb.run is not None and not wandb.run.disabled:
             with torch.no_grad():
                 wandb.log({
                     "embed/median_pairwise_dist": torch.pdist(self._kernel_input()).median().item(),

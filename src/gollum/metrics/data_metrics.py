@@ -57,6 +57,17 @@ def log_bo_metrics(data_stats, train_y, epoch=0, prefix=""):
     log_quantile_counts(data_stats, train_y, epoch, prefix=prefix)
 
 
+def calculate_bo_metrics(data_stats, train_y):
+    metrics = {"train/best_so_far": train_y.max().item()}
+    for n in [1, 3, 5, 10]:
+        threshold = _to_device(data_stats[f"top_{n}"], train_y)
+        metrics[f"top_{n}_count"] = (train_y >= threshold).sum().item()
+    for q in [75, 90, 95, 99]:
+        threshold = _to_device(data_stats[f"target_q{q}"], train_y)
+        metrics[f"quantile_{q}_count"] = (train_y >= threshold).sum().item()
+    return metrics
+
+
 def log_best_so_far(train_y, epoch=0, prefix=""):
     """
     Log the best-so-far value to WandB.
