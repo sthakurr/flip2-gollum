@@ -1,7 +1,7 @@
 data:
   class_path: gollum.data.module.BaseDataModule
   init_args:
-    data_path: data/flip2/alpha-amylase/one_to_many_train.csv
+    data_path: data/flip2/alpha-amylase/far.csv
     input_column: sequence
     target_column: target
     maximize: true
@@ -65,7 +65,6 @@ surrogate_model:
         normalize_embeddings: false
         lora_dropout: 0.2
         trainable: true
-name: llmphi_esmc_mutpool
+name: aa_far
 phase1_iters: 5
-phase2_iters: 3
 seed: 0
