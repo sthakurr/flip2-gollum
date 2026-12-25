@@ -10,6 +10,7 @@ import wandb
 from tqdm import tqdm
 
 from gollum.bo.config import CHECKPOINT_DIR
+from gollum.metrics.data_metrics import coverage_bands
 from gollum.metrics import (
     calculate_data_stats,
     log_bo_metrics,
@@ -111,18 +112,13 @@ def run_bo(config, dm, bo, data_stats, n_iters=None):
     full_train_x = torch.cat([dm.train_x, dm.heldout_x], dim=0)
     full_train_y = torch.cat([dm.train_y, dm.heldout_y], dim=0)
     train_pool_stats = calculate_data_stats(full_train_x, full_train_y)
-    train_y_flat = full_train_y.squeeze()
-    coverage_bands = {}  # label (e.g. 5) -> (threshold, band_size)
-    for q, label in [(0.99, 1), (0.95, 5), (0.90, 10)]:
-        thr = train_pool_stats[f"target_q{int(q * 100)}"]
-        band_size = int((train_y_flat >= thr).sum().item())
-        coverage_bands[label] = (thr, max(band_size, 1))
+    bands = coverage_bands(full_train_y, train_pool_stats, bo.batch_size)
 
     def _log_train_coverage(epoch):
         flat = dm.train_y.squeeze()
-        for label, (thr, band_size) in coverage_bands.items():
+        for label, (thr, band_size) in bands.items():
             n_hit = int((flat >= thr.to(flat.device)).sum().item())
-            wandb.log({f"train/coverage_top{label}": n_hit / band_size, "epoch": epoch})
+            wandb.log({f"train/coverage_top{label}": min(n_hit, band_size) / band_size, "epoch": epoch})
 
     # Opt-in latent diagnostics (DeepGP only): once per BO epoch, embed the whole
     # train+heldout pool with that epoch's just-fit model to plot latent-space
@@ -287,13 +283,7 @@ def run_phase2(config, dm, bo, n_iters, epoch_offset=0,
     test_stats = calculate_data_stats(dm.test_x, dm.test_y)
     f_max = dm.test_y.max().item()
 
-    # Top-q% coverage denominators: how many test points fall in each top band.
-    test_y_flat = dm.test_y.squeeze()
-    coverage_bands = {}  # label (e.g. 5) -> (threshold, band_size)
-    for q, label in [(0.99, 1), (0.95, 5), (0.90, 10)]:
-        thr = test_stats[f"target_q{int(q * 100)}"]
-        band_size = int((test_y_flat >= thr).sum().item())
-        coverage_bands[label] = (thr, max(band_size, 1))
+    bands = coverage_bands(dm.test_y, test_stats, batch)
 
     train_x, train_y, design_x, design_y, acquired_test_y = _build_phase2_seed(
         config, dm, seed_source, seed_size, device
@@ -318,9 +308,9 @@ def run_phase2(config, dm, bo, n_iters, epoch_offset=0,
         )
         log_bo_metrics(test_stats, acquired_test_y, epoch=epoch, prefix="phase2/")
         flat = acquired_test_y.squeeze()
-        for label, (thr, band_size) in coverage_bands.items():
+        for label, (thr, band_size) in bands.items():
             n_hit = int((flat >= thr.to(flat.device)).sum().item())
-            wandb.log({f"phase2/coverage_top{label}": n_hit / band_size, "epoch": epoch})
+            wandb.log({f"phase2/coverage_top{label}": min(n_hit, band_size) / band_size, "epoch": epoch})
 
     # Log the starting point (iter -1 relative): for `none` the random test init
     # already contributes coverage; for train seeds acquired_test_y is empty.
