@@ -2,6 +2,18 @@ import torch
 import wandb
 
 
+def coverage_bands(y, stats, batch_size):
+    """Keep the percentile cutoffs fixed and cap top-5% recall at five batches."""
+    bands = {}
+    for label in (1, 5, 10):
+        threshold = stats[f"target_q{100 - label}"]
+        count = int((y >= threshold).sum().item())
+        if label == 5:
+            count = min(count, 5 * batch_size)
+        bands[label] = (threshold, max(count, 1))
+    return bands
+
+
 def calculate_data_stats(x, y):
     """
     Calculate statistics of the dataset.

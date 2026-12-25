@@ -3,7 +3,9 @@ from gpytorch.metrics import (
     negative_log_predictive_density,
     quantile_coverage_error,
 )
+from linear_operator.utils.errors import NotPSDError
 import math
+import warnings
 from scipy.stats import spearmanr
 import wandb
 import torch
@@ -73,7 +75,15 @@ def calculate_model_fit_metrics(posterior, y, stage="train", train_y=None):
     r2 = y.new_tensor(float("nan"))
     if total_variation > 0:
         r2 = 1 - torch.sum((y - preds) ** 2) / total_variation
-    nlpd = negative_log_predictive_density(posterior, y)
+    try:
+        nlpd = negative_log_predictive_density(posterior, y)
+    except NotPSDError as exc:
+        if stage != "acquired":
+            raise
+        # Only joint NLPD needs the full batch covariance. Keep marginal scores
+        # and the already selected BO batch when its factorization fails.
+        warnings.warn(f"Acquired joint NLPD unavailable: {exc}", RuntimeWarning)
+        nlpd = y.new_tensor(float("nan"))
     if train_y is not None:
         train_y = train_y.reshape(-1).to(preds)
     if train_y is not None and (train_y.numel() < 2 or train_y.var() == 0):

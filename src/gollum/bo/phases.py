@@ -17,7 +17,7 @@ from gollum.metrics import (
     log_bo_metrics,
     log_surrogate_eval,
 )
-from gollum.metrics.data_metrics import calculate_bo_metrics
+from gollum.metrics.data_metrics import calculate_bo_metrics, coverage_bands
 
 
 def _run_out_dir():
@@ -136,22 +136,19 @@ def run_bo(config, dm, bo, data_stats, n_iters=None):
     full_train_x = torch.cat([dm.train_x, dm.heldout_x], dim=0)
     full_train_y = torch.cat([dm.train_y, dm.heldout_y], dim=0)
     train_pool_stats = calculate_data_stats(full_train_x, full_train_y)
-    train_y_flat = full_train_y.squeeze()
-    coverage_bands = {}  # label (e.g. 5) -> (threshold, band_size)
-    for q, label in [(0.99, 1), (0.95, 5), (0.90, 10)]:
-        thr = train_pool_stats[f"target_q{int(q * 100)}"]
-        band_size = int((train_y_flat >= thr).sum().item())
-        coverage_bands[label] = (thr, max(band_size, 1))
+    bands = coverage_bands(full_train_y, train_pool_stats, bo.batch_size)
 
     def _train_coverage():
         flat = dm.train_y.squeeze()
         metrics = {}
-        for label, (thr, band_size) in coverage_bands.items():
+        for label, (thr, band_size) in bands.items():
             n_hit = int((flat >= thr.to(flat.device)).sum().item())
-            metrics[f"train/coverage_top{label}"] = n_hit / band_size
+            metrics[f"train/coverage_top{label}"] = min(n_hit, band_size) / band_size
         return metrics
 
     results_dir = config.get("results_dir")
+    if config.get("position_probe") and not results_dir:
+        raise ValueError("Position probes require a results_dir")
     results = []
     wandb_enabled = wandb.run is not None and not wandb.run.disabled
 
@@ -167,6 +164,7 @@ def run_bo(config, dm, bo, data_stats, n_iters=None):
                 "iteration_seconds": elapsed_seconds,
                 **calculate_bo_metrics(data_stats, dm.train_y),
                 **coverage,
+                "top5pct_denominator": bands[5][1],
                 "top5pct_coverage": coverage["train/coverage_top5"],
                 **(calibration_metrics or {}),
             }
@@ -207,6 +205,13 @@ def run_bo(config, dm, bo, data_stats, n_iters=None):
 
         ## this trains the model, updates acqf and returns the next point to evaluate
         x_next = bo.suggest_next_experiments(train_x, train_y, design_space)
+        if config.get("position_probe"):
+            from gollum.metrics.position_probes import evaluate_position_probes
+
+            evaluate_position_probes(
+                bo.surrogate_model.finetuning_model, dm, i + 1,
+                config.get("position_probe_alpha", 1.0), results_dir,
+            )
         if diag is not None:
             diag.record(bo.surrogate_model, i)
         log_acq_topk(dm, getattr(bo, "last_acq_scores", None), i, output_dir=results_dir)
@@ -351,13 +356,7 @@ def run_phase2(config, dm, bo, n_iters, epoch_offset=0,
     test_stats = calculate_data_stats(dm.test_x, dm.test_y)
     f_max = dm.test_y.max().item()
 
-    # Top-q% coverage denominators: how many test points fall in each top band.
-    test_y_flat = dm.test_y.squeeze()
-    coverage_bands = {}  # label (e.g. 5) -> (threshold, band_size)
-    for q, label in [(0.99, 1), (0.95, 5), (0.90, 10)]:
-        thr = test_stats[f"target_q{int(q * 100)}"]
-        band_size = int((test_y_flat >= thr).sum().item())
-        coverage_bands[label] = (thr, max(band_size, 1))
+    bands = coverage_bands(dm.test_y, test_stats, batch)
 
     train_x, train_y, design_x, design_y, acquired_test_y = _build_phase2_seed(
         config, dm, seed_source, seed_size, device
@@ -382,9 +381,9 @@ def run_phase2(config, dm, bo, n_iters, epoch_offset=0,
         )
         log_bo_metrics(test_stats, acquired_test_y, epoch=epoch, prefix="phase2/")
         flat = acquired_test_y.squeeze()
-        for label, (thr, band_size) in coverage_bands.items():
+        for label, (thr, band_size) in bands.items():
             n_hit = int((flat >= thr.to(flat.device)).sum().item())
-            wandb.log({f"phase2/coverage_top{label}": n_hit / band_size, "epoch": epoch})
+            wandb.log({f"phase2/coverage_top{label}": min(n_hit, band_size) / band_size, "epoch": epoch})
 
     # Log the starting point (iter -1 relative): for `none` the random test init
     # already contributes coverage; for train seeds acquired_test_y is empty.

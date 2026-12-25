@@ -23,9 +23,9 @@ from pytorch_lightning import seed_everything
 
 from gollum.utils.config import instantiate_class, flatten
 from gollum.metrics import calculate_data_stats, log_bo_metrics, log_data_stats
+from gollum.metrics.data_metrics import coverage_bands
 
 PROJECT = "gollum-flip2-final"           # same W&B project as the BO runs
-COVERAGE_QS = [(0.99, 1), (0.95, 5), (0.90, 10)]
 
 
 def setup_data(config):
@@ -43,21 +43,11 @@ def setup_data(config):
     )
 
 
-def _coverage_bands(y_flat, stats):
-    """thr + band_size per top-q band, exactly as run_bo / run_phase2 compute them."""
-    bands = {}
-    for q, label in COVERAGE_QS:
-        thr = stats[f"target_q{int(q * 100)}"]
-        band_size = int((y_flat >= thr).sum().item())
-        bands[label] = (thr, max(band_size, 1))
-    return bands
-
-
 def _log_coverage(prefix, bands, acquired_y, epoch):
     flat = acquired_y.squeeze()
     for label, (thr, band_size) in bands.items():
         n_hit = int((flat >= thr).sum().item()) if acquired_y.numel() else 0
-        wandb.log({f"{prefix}coverage_top{label}": n_hit / band_size, "epoch": epoch})
+        wandb.log({f"{prefix}coverage_top{label}": min(n_hit, band_size) / band_size, "epoch": epoch})
 
 
 def run_phase1_random(dm, data_stats, n_iters, batch, rng):
@@ -66,7 +56,7 @@ def run_phase1_random(dm, data_stats, n_iters, batch, rng):
     pool_stats = calculate_data_stats(
         torch.cat([dm.train_x, dm.heldout_x], dim=0), full_y
     )
-    bands = _coverage_bands(full_y.squeeze(), pool_stats)
+    bands = coverage_bands(full_y, pool_stats, batch)
 
     train_y = dm.train_y.clone()
     heldout_y = dm.heldout_y.clone()
@@ -93,7 +83,7 @@ def run_phase2_random(dm, n_iters, epoch_offset, batch, rng):
     """Phase-2 random acquisition over the held-aside test split (dm.test_*)."""
     test_stats = calculate_data_stats(dm.test_x, dm.test_y)
     f_max = dm.test_y.max().item()
-    bands = _coverage_bands(dm.test_y.squeeze(), test_stats)
+    bands = coverage_bands(dm.test_y, test_stats, batch)
 
     design_y = dm.test_y.clone()
     acquired = dm.test_y.new_empty((0, dm.test_y.shape[-1]))

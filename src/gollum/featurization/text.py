@@ -165,14 +165,15 @@ def get_tokens(
         from esm.tokenization import get_esmc_model_tokenizers
 
         tokenizer = get_esmc_model_tokenizers()
+        # Keep one width across batches, including BOS and EOS for long proteins.
+        token_width = max(512, max(map(len, texts)) + 2)
         token_batches = []
         for i in range(0, len(texts), batch_size):
             batch = texts[i : i + batch_size]
             encoded = tokenizer(
                 batch,
                 padding=True,
-                truncation=True,
-                max_length=512,
+                truncation=False,
                 return_tensors="pt",
             )
             ids = encoded.get("input_ids")
@@ -182,7 +183,7 @@ def get_tokens(
             if masks is None:
                 masks = (ids != tokenizer.pad_token_id).long()
 
-            pad_len = 512 - ids.size(1)
+            pad_len = token_width - ids.size(1)
             if pad_len > 0:
                 ids = torch.nn.functional.pad(ids, (0, pad_len), value=tokenizer.pad_token_id)
                 masks = torch.nn.functional.pad(masks, (0, pad_len), value=0)
@@ -544,7 +545,7 @@ def get_esmc_embeddings(
         ):
             batch = texts[i : i + batch_size]
             tok = client.tokenizer(
-                batch, padding=True, truncation=True, return_tensors="pt"
+                batch, padding=True, truncation=False, return_tensors="pt"
             )
             input_ids = tok["input_ids"].to(device)
             attn = tok["attention_mask"].to(device)
