@@ -165,14 +165,15 @@ def get_tokens(
         from esm.tokenization import get_esmc_model_tokenizers
 
         tokenizer = get_esmc_model_tokenizers()
+        # Keep historical Sobol inputs for short assays. McbA needs 518 + BOS/EOS.
+        width = max(512, max(map(len, texts)) + 2)
         token_batches = []
         for i in range(0, len(texts), batch_size):
             batch = texts[i : i + batch_size]
             encoded = tokenizer(
                 batch,
                 padding=True,
-                truncation=True,
-                max_length=512,
+                truncation=False,
                 return_tensors="pt",
             )
             ids = encoded.get("input_ids")
@@ -182,7 +183,7 @@ def get_tokens(
             if masks is None:
                 masks = (ids != tokenizer.pad_token_id).long()
 
-            pad_len = 512 - ids.size(1)
+            pad_len = width - ids.size(1)
             if pad_len > 0:
                 ids = torch.nn.functional.pad(ids, (0, pad_len), value=tokenizer.pad_token_id)
                 masks = torch.nn.functional.pad(masks, (0, pad_len), value=0)

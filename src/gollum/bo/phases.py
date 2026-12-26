@@ -2,6 +2,7 @@
 ranking eval, and Phase-2 acquisition over the test split.
 """
 import os
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -10,6 +11,7 @@ import wandb
 from tqdm import tqdm
 
 from gollum.bo.config import CHECKPOINT_DIR
+from gollum.bo.calibration import evaluate, timestamp
 from gollum.metrics.data_metrics import coverage_bands
 from gollum.metrics import (
     calculate_data_stats,
@@ -32,7 +34,7 @@ def _run_out_dir():
     raise OSError("no writable output directory for run logs")
 
 
-def log_acq_topk(dm, scores, iteration, top_n=200):
+def log_acq_topk(dm, scores, iteration, top_n=200, out=None):
     """Append the top-`top_n` design-space sequences by acquisition value to
     CHECKPOINT_DIR/<run>/acq_topk_sequences.csv (one block per BO iteration).
     No-op if `scores` is None (acquisition paths that don't set them)."""
@@ -42,7 +44,7 @@ def log_acq_topk(dm, scores, iteration, top_n=200):
     scores = scores.reshape(-1).cpu()
     top = torch.topk(scores, min(top_n, scores.numel()))
     orig = np.asarray(dm.heldout_indices)[top.indices.numpy()]
-    path = os.path.join(_run_out_dir(), "acq_topk_sequences.csv")
+    path = os.path.join(out or _run_out_dir(), "acq_topk_sequences.csv")
     write_header = not os.path.exists(path)
     with open(path, "a", newline="") as fh:
         w = csv.writer(fh)
@@ -54,12 +56,12 @@ def log_acq_topk(dm, scores, iteration, top_n=200):
                         row[dm.input_column], row[dm.target_column]])
 
 
-def log_acquired(dm, original_indices, iteration):
+def log_acquired(dm, original_indices, iteration, out=None):
     """Append the Phase-1 batch acquired at `iteration` to
     CHECKPOINT_DIR/<run>/acquired_sequences.csv, with each sequence's true
     fitness. `original_indices` index into dm.data."""
     import csv
-    path = os.path.join(_run_out_dir(), "acquired_sequences.csv")
+    path = os.path.join(out or _run_out_dir(), "acquired_sequences.csv")
     write_header = not os.path.exists(path)
     with open(path, "a", newline="") as fh:
         w = csv.writer(fh)
@@ -114,11 +116,28 @@ def run_bo(config, dm, bo, data_stats, n_iters=None):
     train_pool_stats = calculate_data_stats(full_train_x, full_train_y)
     bands = coverage_bands(full_train_y, train_pool_stats, bo.batch_size)
 
-    def _log_train_coverage(epoch):
-        flat = dm.train_y.squeeze()
+    out = config.get("results_dir")
+    history = []
+    device = bo.tkwargs["device"]
+
+    def record(epoch, timings=None):
+        metrics = {}
+        flat = dm.train_y.flatten()
         for label, (thr, band_size) in bands.items():
             n_hit = int((flat >= thr.to(flat.device)).sum().item())
-            wandb.log({f"train/coverage_top{label}": min(n_hit, band_size) / band_size, "epoch": epoch})
+            metrics[f"train/coverage_top{label}"] = min(n_hit, band_size) / band_size
+        wandb.log({**metrics, **(timings or {}), "epoch": epoch})
+        if out:
+            history.append({
+                "epoch": epoch, "n_observed": len(flat), "train/best_so_far": flat.max().item(),
+                "top5pct_coverage": metrics["train/coverage_top5"],
+                "top5pct_denominator": bands[5][1], **metrics, **(timings or {}),
+            })
+            pd.DataFrame(history).to_csv(Path(out) / "results.csv", index=False)
+
+    if out:
+        Path(out).mkdir(exist_ok=True, parents=True)
+        record(0)
 
     # Opt-in latent diagnostics (DeepGP only): once per BO epoch, embed the whole
     # train+heldout pool with that epoch's just-fit model to plot latent-space
@@ -137,33 +156,41 @@ def run_bo(config, dm, bo, data_stats, n_iters=None):
         )
 
     for i in tqdm(range(n_iters), colour="blue"):
-        train_x = dm.train_x.clone().to("cuda")
-        train_y = dm.train_y.clone().to("cuda")
-        design_space = dm.heldout_x.clone().to("cuda")
+        train_x = dm.train_x.clone().to(device)
+        train_y = dm.train_y.clone().to(device)
+        design_space = dm.heldout_x.clone().to(device)
 
-        ## this trains the model, updates acqf and returns the next point to evaluate
+        started = timestamp() if out else None
         x_next = bo.suggest_next_experiments(train_x, train_y, design_space)
+        if out:
+            bo_seconds = timestamp() - started
         if diag is not None:
             diag.record(bo.surrogate_model, i)
-        log_acq_topk(dm, getattr(bo, "last_acq_scores", None), i)  # comment out to disable
+        log_acq_topk(dm, getattr(bo, "last_acq_scores", None), i, out=out)  # comment out to disable
         x_next = torch.stack(x_next)
 
         log_bo_metrics(data_stats, dm.train_y, epoch=i)
-        _log_train_coverage(i)
+        if not out:
+            record(i)
 
-        matches = (design_space.unsqueeze(0).to("cuda") == x_next).all(dim=-1)
-        indices = matches.nonzero(as_tuple=True)[1].to("cpu")
-
+        # Bound the temporary equality tensor for the token-based controls.
+        matches = torch.cat([(block.unsqueeze(0) == x_next).all(-1)
+                             for block in design_space.split(512)], dim=1)
         if not torch.all(matches.sum(dim=-1) == 1):
-            print("Unable to find a unique match for some x_next in the dataset.")
-
-        x_next = x_next.squeeze(1)
+            raise ValueError("Expected one pool match per selected row")
+        indices = matches.nonzero(as_tuple=True)[1].cpu()
 
         # update indices tracking
         evaluated_original_indices = dm.heldout_indices[indices]
-        log_acquired(dm, evaluated_original_indices, i)
+        if out:
+            timings = {"fit_seconds": bo.last_fit_seconds,
+                       "acquisition_seconds": bo_seconds - bo.last_fit_seconds}
+            timings.update(evaluate(bo.surrogate_model, design_space[indices],
+                                    dm.heldout_y[indices], evaluated_original_indices,
+                                    i + 1, out))
+        log_acquired(dm, evaluated_original_indices, i, out=out)
         dm.train_indexes = np.append(dm.train_indexes, evaluated_original_indices)
-        dm.heldout_indices = np.delete(dm.heldout_indices, indices)
+        dm.heldout_indices = torch.from_numpy(np.delete(np.asarray(dm.heldout_indices), indices.numpy()))
 
         dm.train_x = dm.x[dm.train_indexes]
         dm.train_y = dm.y[dm.train_indexes]
@@ -197,8 +224,12 @@ def run_bo(config, dm, bo, data_stats, n_iters=None):
         total_indices = len(dm.train_indexes) + len(dm.heldout_indices) + n_test
         assert total_indices == len(dm.x), "Mismatch in the total number of indices"
 
+        if out:
+            record(i + 1, timings)
+
     log_bo_metrics(data_stats, dm.train_y, epoch=n_iters)
-    _log_train_coverage(n_iters)
+    if not out:
+        record(n_iters)
     if diag is not None:
         diag.finalize()
 

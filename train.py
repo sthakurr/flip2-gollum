@@ -72,6 +72,8 @@ def main():
     parser.add_argument("--lora_r", type=int, help="LoRA rank override for the finetuning featurizer")
     parser.add_argument("--lora_dropout", type=float, help="LoRA dropout override for the finetuning featurizer")
     # parser.add_argument("--group", type=str, help="Wandb group runs")
+    parser.add_argument("--results_dir", type=str, default=None,
+                        help="Log phase-1 coverage, timings and noisy calibration per round")
     parser.add_argument("--name", type=str, default=None, help="Wandb run name base")
     parser.add_argument("--wandb_project", type=str, default=None, help="Wandb project name (default gollum-flip2-final)")
     parser.add_argument("--save_model", type=bool, default=False, help="Save the finetuned model after training")

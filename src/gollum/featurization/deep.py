@@ -11,24 +11,25 @@ from torch.nn import init
 from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 
-def token_mutation_pool(hidden, input_ids, consensus_ids, attn_mask):
-    """Average hidden states only at token positions that differ from the consensus.
+def token_mutation_pool(hidden, reference_hidden, input_ids, reference_ids):
+    """Sum contextual deltas at substitutions. Inputs contain aligned residues only."""
+    changed = (input_ids != reference_ids).unsqueeze(-1)
+    return (hidden - reference_hidden).masked_fill(~changed, 0).sum(dim=1)
 
-    ``consensus_ids`` is the per-position most-frequent token id over the featurized
-    set; positions equal to it (special tokens, padding, and unmutated residues are
-    all constant across combinatorial mutants) are excluded. Rows with no mutated
-    positions fall back to a mask-averaged pool. Works for both HF ESM2
-    (last_hidden_state) and ESM-C (embeddings) token layouts.
-    """
-    mask = (input_ids != consensus_ids.unsqueeze(0)) & attn_mask.bool()  # (B, T)
-    m = mask.unsqueeze(-1).to(hidden.dtype)
-    cnt = m.sum(dim=1)  # (B, 1)
-    pooled = (hidden * m).sum(dim=1) / cnt.clamp_min(1.0)
-    nomut = (cnt.squeeze(-1) == 0)
-    if nomut.any():
-        am = attn_mask[nomut].unsqueeze(-1).to(hidden.dtype)
-        pooled[nomut] = (hidden[nomut] * am).sum(dim=1) / am.sum(dim=1).clamp_min(1.0)
-    return pooled
+
+def reference_tokens(tokenizer, sequence):
+    """Require the ESM layout BOS, one token per residue, EOS."""
+    if not sequence or set(sequence) - set("ACDEFGHIKLMNPQRSTVWY"):
+        raise ValueError("Mutation pooling requires a canonical reference_sequence")
+    encoded = tokenizer([sequence], return_tensors="pt")
+    ids = encoded.get("input_ids")
+    if ids is None:
+        ids = encoded["sequence_tokens"]
+    residues = tokenizer.convert_tokens_to_ids(list(sequence))
+    if ids.shape != (1, len(sequence) + 2) or ids[0, 1:-1].tolist() != residues:
+        raise ValueError("Mutation pooling needs one token per residue with BOS and EOS")
+    return ids.long()
+
 
 class BaseNNFeaturizer(nn.Module):
     """
@@ -105,6 +106,7 @@ class LLMFeaturizer(BaseNNFeaturizer):
         target_ratio: float = 0.25,
         from_top: bool = True,
         gradient_checkpointing: bool = True,
+        reference_sequence: Optional[str] = None,
     ):
         super().__init__(input_dim=input_dim, projection_dim=projection_dim)
         print(model_name, "for LLM")
@@ -114,6 +116,9 @@ class LLMFeaturizer(BaseNNFeaturizer):
         self.uses_esmc = "esmc" in model_name.lower()
         self.gradient_checkpointing = gradient_checkpointing
         self.llm, self.tokenizer = get_model_and_tokenizer(model_name, "cuda")
+        if pooling_method == "mutation":
+            ids = reference_tokens(self.tokenizer, reference_sequence)
+            self.register_buffer("reference_ids", ids, persistent=False)
         if trainable:
             target_modules = get_target_layers(
                 self.llm, target_ratio, from_top
@@ -174,12 +179,39 @@ class LLMFeaturizer(BaseNNFeaturizer):
         else:
             self.projector = nn.Identity()
 
-        self.llm = self.llm.to(
-            device=torch.device("cuda"), dtype=torch.float32
-        )
-        self.projector = self.projector.to(
-            device=torch.device("cuda"), dtype=torch.float32
-        )
+        self.to(device=torch.device("cuda"), dtype=torch.float32)
+
+    def _hidden(self, input_ids, attn_mask):
+        def run(ids, mask):
+            if self.uses_esmc:
+                return self.llm(sequence_tokens=ids, sequence_id=None).embeddings
+            model = self.llm
+            if getattr(getattr(model, "config", None), "is_encoder_decoder", False):
+                model = model.encoder
+            return model(input_ids=ids, attention_mask=mask).last_hidden_state
+
+        if not self.trainable:
+            self.llm.eval()
+            with torch.no_grad():
+                return run(input_ids, attn_mask)
+        if self.uses_esmc and self.gradient_checkpointing:
+            return grad_checkpoint(run, input_ids, attn_mask, use_reentrant=False)
+        return run(input_ids, attn_mask)
+
+    def _reference_hidden(self, x, ids_split):
+        # A packed ESM row has a leading BOS and a trailing EOS before padding.
+        # Reject indels or truncation instead of shifting the mutation mask.
+        ref = self.reference_ids
+        length = ref.shape[1]
+        valid = torch.arange(ids_split, device=x.device) < length
+        if (
+            length > ids_split
+            or not torch.equal(x[:, ids_split:].bool(), valid.expand(len(x), -1))
+            or not torch.all(x[:, [0, length - 1]] == ref[:, [0, -1]])
+        ):
+            raise ValueError("Mutation pooling requires aligned, untruncated substitutions")
+        # Recompute with current LoRA weights every forward. Both paths need gradients.
+        return self._hidden(ref, torch.ones_like(ref))[:, 1:-1]
 
     def get_embeddings(self, x, batch_size=64):
         x = x.to(dtype=torch.float32)
@@ -188,49 +220,22 @@ class LLMFeaturizer(BaseNNFeaturizer):
         n_points = x.size(0)
         ids_split = int(x.shape[-1] / 2)
 
-        # Per-position consensus token id over the whole featurized set, for
-        # mutation-site pooling (positions differing from it are the mutations).
-        consensus_ids = None
         if self.pooling_method == "mutation":
-            consensus_ids = x[:, :ids_split].long().mode(dim=0).values
+            ref_hidden = self._reference_hidden(x, ids_split)
+            residues = slice(1, self.reference_ids.size(1) - 1)
 
         embedding_chunks = []
 
-        current_idx = 0
         for start_idx in range(0, n_points, batch_size):
             end_idx = min(start_idx + batch_size, n_points)
             input_ids = x[start_idx:end_idx, :ids_split].long()
             attn_mask = x[start_idx:end_idx, ids_split:].long()
 
-            _config = getattr(self.llm, "config", None)
-            is_enc_dec = getattr(_config, "is_encoder_decoder", False)
-
-            def run(ids, mask):
-                if self.uses_esmc:
-                    return self.llm(sequence_tokens=ids, sequence_id=None)
-                if is_enc_dec:
-                    return self.llm.encoder(input_ids=ids, attention_mask=mask)
-                return self.llm(input_ids=ids, attention_mask=mask)
-
-            if self.trainable:
-                if self.uses_esmc and self.gradient_checkpointing:
-                    outputs = grad_checkpoint(
-                        lambda t: run(t, attn_mask), input_ids, use_reentrant=False
-                    )
-                else:
-                    outputs = run(input_ids, attn_mask)
-            else:
-                self.llm.eval()
-                with torch.no_grad():
-                    outputs = run(input_ids, attn_mask)
-
-            last_hidden_state = (
-                outputs.embeddings if self.uses_esmc else outputs.last_hidden_state
-            )
-
+            last_hidden_state = self._hidden(input_ids, attn_mask)
             if self.pooling_method == "mutation":
                 pooled = token_mutation_pool(
-                    last_hidden_state, input_ids, consensus_ids, attn_mask
+                    last_hidden_state[:, residues], ref_hidden,
+                    input_ids[:, residues], self.reference_ids[:, 1:-1],
                 )
             elif self.pooling_method == "average":
                 pooled = (esmc_pool(last_hidden_state, attn_mask, "average")
@@ -264,10 +269,8 @@ class LLMFeaturizer(BaseNNFeaturizer):
             if self.normalize_embeddings:
                 pooled = F.normalize(pooled, p=2, dim=1)
 
-            batch_size = pooled.size(0)
             embedding_chunks.append(pooled.to(dtype=torch.float64))
-            current_idx += batch_size
-            del outputs, last_hidden_state, pooled
+            del last_hidden_state, pooled
         
         embeddings = torch.cat(embedding_chunks, dim=0)
         return embeddings
@@ -283,8 +286,15 @@ class LLMFeaturizer(BaseNNFeaturizer):
             all_candidates = x[:, n_train - 1, :]
             with torch.no_grad():
 
-                train_embeddings = self.get_embeddings(train_data)
-                all_candidate_embeddings = self.get_embeddings(all_candidates)
+                if self.pooling_method == "mutation":
+                    # Share the same reference pass across observed and query rows.
+                    features = self.get_embeddings(torch.cat((train_data, all_candidates)))
+                    train_embeddings, all_candidate_embeddings = features.split(
+                        [len(train_data), n_candidates]
+                    )
+                else:
+                    train_embeddings = self.get_embeddings(train_data)
+                    all_candidate_embeddings = self.get_embeddings(all_candidates)
 
             train_embeddings = train_embeddings.unsqueeze(0).expand(
                 n_candidates, -1, -1

@@ -1,6 +1,7 @@
 """Run orchestration: build the data module and optimizer from a config, then
 drive the phases (Phase-1 BO, test eval, Phase-2 BO) inside a single W&B run.
 """
+import json
 import logging
 import os
 
@@ -72,6 +73,11 @@ def train(config):
         config=wandb_config, name=run_name
     ) as run:
 
+        if config.get("results_dir"):
+            directory = config["results_dir"]
+            os.makedirs(directory, exist_ok=True)
+            with open(os.path.join(directory, "config.json"), "w") as handle:
+                json.dump(config, handle, indent=2, default=str)
         dm = setup_data(config)
         bo = setup_bo_optimizer(config)
 

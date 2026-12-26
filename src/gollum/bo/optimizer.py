@@ -3,6 +3,7 @@ from copy import deepcopy
 from gollum.data.utils import torch_delete_rows
 from gollum.utils.config import instantiate_class
 import torch
+from time import perf_counter
 import warnings
 
 class BotorchOptimizer:
@@ -94,7 +95,13 @@ class BotorchOptimizer:
         train_y,
         design_space,
     ):
+        if train_x.is_cuda:
+            torch.cuda.synchronize(train_x.device)
+        start = perf_counter()
         self.train_surrogate_model(train_x, train_y)
+        if train_x.is_cuda:
+            torch.cuda.synchronize(train_x.device)
+        self.last_fit_seconds = perf_counter() - start
         self._bo_iter += 1
 
         additional_acq_function_params = self.update_acquisition_function_params(

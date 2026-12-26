@@ -100,6 +100,14 @@ def validate_configuration(config):
         if not is_llm_featurizer and representation == "get_tokens":
             raise ValueError("DeepGP with ProjectionLayer requires pre-computed embeddings, not 'get_tokens'.")
 
+        # Resolve once after CLI data-path overrides, before logging or fitting.
+        if is_llm_featurizer:
+            ft = config["surrogate_model"]["init_args"]["finetuning_model"]["init_args"]
+            if ft.get("pooling_method") == "mutation" and ft.get("reference_sequence") is None:
+                from gollum.featurization.references import reference_for
+
+                ft["reference_sequence"] = reference_for(config["data"]["init_args"]["data_path"])
+
     # Ensure model embedding sizes are correct
     model_name = featurizer_config.get("model_name")
     if model_name in MODEL_EMBEDDING_SIZES:

@@ -1,0 +1,10 @@
+# Each entry denotes the exact Phase-1 pool, in pilot priority order.
+trpb_4site: trpB/four_site_combinatorial.csv
+aa_many: alpha-amylase/many.csv
+ired_many: ired/many.csv
+trpb_two: trpB/two_to_many_train.csv
+aa_close: alpha-amylase/close.csv
+aa_far: alpha-amylase/far.csv
+amie_one: amie/single_mutants_train.csv
+bgl3_activity: ../enzyme_landscapes/bgl3/activity.csv
+rgdaao_activity: ../enzyme_landscapes/rgdaao/activity.csv
